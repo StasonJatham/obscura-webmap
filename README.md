@@ -8,8 +8,7 @@ Install [Obscura v0.2.8](https://github.com/h4ckf0r0day/obscura/releases/tag/v0.
 
 ```sh
 cargo build --release --locked
-./target/release/obscura-webmap https://example.com/ --output graph.json
-./target/release/obscura-webmap query graph.json summary
+./target/release/obscura-webmap serve
 ```
 
-Agents can use `query search` to find nodes and `query node` to follow their relationships. Queries work offline against saved graphs. [Agent query reference](docs/agent-queries.md)
+The local API can start, monitor, cancel, and query crawls. [Agent skill](.agents/skills/obscura-webmap/SKILL.md) · [REST API](.agents/skills/obscura-webmap/references/rest-api.md) · [CLI queries](docs/agent-queries.md)

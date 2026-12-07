@@ -1,13 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use clap::ValueEnum;
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use url::Url;
 
+use crate::graph::{Coverage, Edge, Graph, Node};
 use crate::scope::{public_url, resolve};
 
 #[derive(clap::Args)]
@@ -20,7 +22,7 @@ pub struct Args {
 }
 
 #[derive(clap::Subcommand)]
-enum Operation {
+pub(crate) enum Operation {
     #[command(about = "Show the entry node, graph counts, and crawl coverage")]
     Summary,
     #[command(about = "Find nodes by URL, title, page text, or input metadata")]
@@ -43,22 +45,41 @@ enum Operation {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Direction {
+#[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Direction {
     Incoming,
     Outgoing,
+    #[default]
     Both,
 }
 
+const DEFAULT_LIMIT: u32 = 12;
+const MAX_LIMIT: u32 = 50;
+
 #[derive(clap::Args)]
-struct Window {
-    #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u32).range(1..=50))]
+pub(crate) struct Window {
+    #[arg(long, default_value_t = DEFAULT_LIMIT, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_LIMIT)))]
     limit: u32,
     #[arg(long, default_value_t = 0)]
     offset: usize,
 }
 
 impl Window {
+    pub(crate) fn from_options(limit: Option<u32>, offset: Option<usize>) -> Result<Self, Value> {
+        let limit = limit.unwrap_or(DEFAULT_LIMIT);
+        if !(1..=MAX_LIMIT).contains(&limit) {
+            return Err(error_json(
+                "invalid_parameters",
+                "limit must be between 1 and 50",
+            ));
+        }
+        Ok(Self {
+            limit,
+            offset: offset.unwrap_or_default(),
+        })
+    }
+
     fn select<T>(&self, list: impl IntoIterator<Item = T>) -> impl Iterator<Item = T> {
         list.into_iter().skip(self.offset).take(self.limit as usize)
     }
@@ -69,43 +90,34 @@ impl Window {
     }
 }
 
-#[derive(Deserialize)]
-struct SavedGraph {
+#[derive(Deserialize, Serialize)]
+pub(crate) struct SavedGraph {
     schema_version: u32,
     seed: String,
-    coverage: Value,
+    coverage: Coverage,
     nodes: BTreeMap<String, Node>,
     edges: Vec<Edge>,
+    #[serde(skip)]
+    adjacency: OnceLock<HashMap<String, Vec<usize>>>,
 }
 
-#[derive(Deserialize)]
-struct Node {
-    kind: String,
-    url: Option<String>,
-    #[serde(default)]
-    details: Value,
-}
-
-#[derive(Deserialize)]
-struct Edge {
-    from: String,
-    to: String,
-    relation: String,
-    #[serde(flatten)]
-    observation: Map<String, Value>,
+impl From<Graph> for SavedGraph {
+    fn from(graph: Graph) -> Self {
+        Self {
+            schema_version: graph.schema_version,
+            seed: graph.seed,
+            coverage: graph.coverage,
+            nodes: graph.nodes,
+            edges: graph.edges.into_iter().collect(),
+            adjacency: OnceLock::new(),
+        }
+    }
 }
 
 pub fn run(args: Args) -> io::Result<i32> {
-    let (result, code) = match File::open(&args.graph) {
-        Ok(file) => match serde_json::from_reader::<_, SavedGraph>(BufReader::new(file)) {
-            Ok(graph) if graph.schema_version == 1 => graph.execute(args.operation),
-            Ok(graph) => (
-                json!({"schema_version":1,"error":{"code":"unsupported_graph_version","version":graph.schema_version}}),
-                2,
-            ),
-            Err(error) => (error_json("invalid_graph", &error.to_string()), 2),
-        },
-        Err(error) => (error_json("graph_open_failed", &error.to_string()), 2),
+    let (result, code) = match SavedGraph::load(&args.graph) {
+        Ok(graph) => graph.execute(args.operation),
+        Err(error) => (error, 2),
     };
     let mut output = io::stdout().lock();
     serde_json::to_writer(&mut output, &result)?;
@@ -113,12 +125,49 @@ pub fn run(args: Args) -> io::Result<i32> {
     Ok(code)
 }
 
-fn error_json(code: &str, message: &str) -> Value {
+pub(crate) fn error_json(code: &str, message: &str) -> Value {
     json!({"schema_version":1,"error":{"code":code,"message":message}})
 }
 
 impl SavedGraph {
-    fn execute(&self, action: Operation) -> (Value, i32) {
+    pub(crate) fn load(path: &Path) -> Result<Self, Value> {
+        let file = File::open(path)
+            .map_err(|error| error_json("graph_open_failed", &error.to_string()))?;
+        let graph: Self = serde_json::from_reader(BufReader::new(file))
+            .map_err(|error| error_json("invalid_graph", &error.to_string()))?;
+        if graph.schema_version != 1 {
+            return Err(json!({
+                "schema_version":1,
+                "error":{"code":"unsupported_graph_version","version":graph.schema_version},
+            }));
+        }
+        Ok(graph)
+    }
+
+    pub(crate) fn index(&self) {
+        self.adjacency.get_or_init(|| {
+            let mut adjacency: HashMap<String, Vec<usize>> = HashMap::new();
+            for (index, edge) in self.edges.iter().enumerate() {
+                adjacency.entry(edge.from.clone()).or_default().push(index);
+                if edge.from != edge.to {
+                    adjacency.entry(edge.to.clone()).or_default().push(index);
+                }
+            }
+            adjacency
+        });
+    }
+
+    fn related_edges(&self, id: &str) -> impl Iterator<Item = (usize, &Edge)> {
+        self.index();
+        self.adjacency
+            .get()
+            .and_then(|index| index.get(id))
+            .into_iter()
+            .flatten()
+            .map(|&index| (index, &self.edges[index]))
+    }
+
+    pub(crate) fn execute(&self, action: Operation) -> (Value, i32) {
         match action {
             Operation::Summary => (self.summary(), 0),
             Operation::Search { term, kind, window } => (
@@ -134,14 +183,14 @@ impl SavedGraph {
         }
     }
 
-    fn summary(&self) -> Value {
+    pub(crate) fn summary(&self) -> Value {
         let mut kinds = BTreeMap::new();
         let mut relations = BTreeMap::new();
         for node in self.nodes.values() {
-            *kinds.entry(node.kind.as_str()).or_insert(0) += 1;
+            *kinds.entry(node.kind.as_ref()).or_insert(0) += 1;
         }
         for edge in &self.edges {
-            *relations.entry(edge.relation.as_str()).or_insert(0) += 1;
+            *relations.entry(edge.relation.as_ref()).or_insert(0) += 1;
         }
         let entry = format!("page:{}", self.seed);
         json!({
@@ -194,8 +243,8 @@ impl SavedGraph {
         };
 
         let forms: BTreeSet<_> = if node.kind == "page" && direction != Direction::Incoming {
-            self.edges
-                .iter()
+            self.related_edges(id)
+                .map(|(_, edge)| edge)
                 .filter(|edge| edge.from == *id && edge.relation == "contains_form")
                 .map(|edge| edge.to.as_str())
                 .collect()
@@ -205,13 +254,20 @@ impl SavedGraph {
 
         let mut counts = BTreeMap::new();
         let mut matches = Vec::new();
-        for edge in &self.edges {
+        let form_edges = forms.iter().flat_map(|form| {
+            self.related_edges(form).filter(move |(_, edge)| {
+                edge.from == *form
+                    && edge.to != *id
+                    && matches!(edge.relation.as_ref(), "contains_input" | "declares_action")
+            })
+        });
+        for (index, edge) in self.related_edges(id).chain(form_edges) {
             let connection = if edge.from == *id && direction != Direction::Incoming {
                 Some(("outgoing", &edge.to, None))
             } else if edge.to == *id && direction != Direction::Outgoing {
                 Some(("incoming", &edge.from, None))
             } else if forms.contains(edge.from.as_str())
-                && matches!(edge.relation.as_str(), "contains_input" | "declares_action")
+                && matches!(edge.relation.as_ref(), "contains_input" | "declares_action")
             {
                 Some(("outgoing", &edge.to, Some(edge.from.as_str())))
             } else {
@@ -223,16 +279,20 @@ impl SavedGraph {
             let Some(peer) = self.nodes.get(target) else {
                 continue;
             };
-            *counts.entry(edge.relation.as_str()).or_insert(0) += 1;
-            if relations.is_empty() || relations.iter().any(|relation| relation == &edge.relation) {
-                matches.push((edge, dir, target, peer, via));
+            *counts.entry(edge.relation.as_ref()).or_insert(0) += 1;
+            if relations.is_empty()
+                || relations
+                    .iter()
+                    .any(|relation| relation.as_str() == edge.relation.as_ref())
+            {
+                matches.push((index, edge, dir, target, peer, via));
             }
         }
-        matches.sort_by_key(|(edge, _, _, _, _)| priority(&edge.relation));
+        matches.sort_unstable_by_key(|(index, edge, ..)| (priority(&edge.relation), *index));
         let total = matches.len();
         let connections: Vec<_> = window
             .select(matches)
-            .map(|(edge, dir, target, peer, via)| {
+            .map(|(_, edge, dir, target, peer, via)| {
                 let mut result = json!({
                     "direction":dir,"relation":edge.relation,"evidence":evidence(&edge.relation),
                     "node":peer.reference(target)
@@ -240,11 +300,21 @@ impl SavedGraph {
                 if let Some(form) = via {
                     result["via"] = json!(form);
                 }
-                for key in ["label", "status", "failure", "mime", "resource_type"] {
-                    if let Some(value) = edge.observation.get(key) {
-                        result[key] = value.clone();
+                for (key, value) in [
+                    ("label", edge.label.as_deref().map(Value::from)),
+                    ("status", edge.status.map(Value::from)),
+                    ("failure", edge.failure.as_deref().map(Value::from)),
+                    ("mime", edge.mime.as_deref().map(Value::from)),
+                    (
+                        "resource_type",
+                        edge.resource_type.as_deref().map(Value::from),
+                    ),
+                ] {
+                    if let Some(value) = value {
+                        result[key] = value;
                     }
                 }
+
                 result
             })
             .collect();

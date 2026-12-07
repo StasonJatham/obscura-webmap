@@ -21,3 +21,15 @@ cargo build --release --locked
 /usr/bin/time -lp ./target/release/obscura-webmap https://books.toscrape.com/ \
   --concurrency 4 --max-pages 16 --output graph.json
 ```
+
+## Local REST queries
+
+Measured with the release binary on macOS ARM64 using the saved 3.1 MB `karl.fail` graph. Each row uses 10 warmup requests and 100 measured requests on one loopback keep-alive connection. The service loads and indexes the graph before accepting requests.
+
+| Request | Median | p95 | JSON bytes |
+| --- | ---: | ---: | ---: |
+| Summary | 0.134 ms | 0.158 ms | 840 |
+| Search, three input matches | 0.389 ms | 0.437 ms | 441 |
+| Root node, eight connections | 0.131 ms | 0.152 ms | 5,778 |
+
+These measurements cover graph lookup after a crawl. A full export matched the saved graph.

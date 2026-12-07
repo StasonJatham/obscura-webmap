@@ -13,19 +13,7 @@ use serde_json::Value;
 fn maps_rendered_app_and_network() {
     let obscura =
         std::env::var_os("OBSCURA_BIN").expect("set OBSCURA_BIN to the Obscura executable");
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let site = format!("http://127.0.0.1:{port}");
-    let paths = Arc::new(Mutex::new(Vec::new()));
-    let observed = paths.clone();
-    let origin = site.clone();
-    thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let origin = origin.clone();
-            let observed = observed.clone();
-            thread::spawn(move || answer(stream, &origin, port, &observed));
-        }
-    });
+    let (site, paths) = start_site();
     let directory = tempfile::tempdir().unwrap();
     let dot = directory.path().join("graph.dot");
     let output = Command::new(env!("CARGO_BIN_EXE_obscura-webmap"))
@@ -140,6 +128,194 @@ fn maps_rendered_app_and_network() {
     );
 }
 
+fn start_site() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let site = format!("http://127.0.0.1:{port}");
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let observed = paths.clone();
+    let origin = site.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let origin = origin.clone();
+            let observed = observed.clone();
+            thread::spawn(move || answer(stream, &origin, port, &observed));
+        }
+    });
+    (site, paths)
+}
+
+#[tokio::test]
+#[ignore = "requires the Obscura v0.2.8 executable in OBSCURA_BIN"]
+async fn rest_controls_and_queries_a_crawl() {
+    use reqwest::StatusCode;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::process::Command;
+    use tokio::time::{sleep, timeout};
+
+    let obscura =
+        std::env::var_os("OBSCURA_BIN").expect("set OBSCURA_BIN to the Obscura executable");
+    let (site, _) = start_site();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_obscura-webmap"))
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--allow-private-network",
+            "--obscura",
+        ])
+        .arg(obscura)
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut logs = BufReader::new(server.stderr.take().unwrap()).lines();
+    let log = timeout(Duration::from_secs(8), logs.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let base = log
+        .strip_prefix("Obscura Webmap API listening on ")
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    let start = |url: String, max_pages: usize| {
+        client
+            .post(format!("{base}/v1/scans"))
+            .header("content-type", "application/json")
+            .body(serde_json::json!({"url":url,"max_pages":max_pages,"settle_ms":900}).to_string())
+    };
+    let response = start(format!("{site}/slow"), 1).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let status_url = format!("{base}{}", response.headers()["location"].to_str().unwrap());
+    assert_eq!(
+        start(site.clone(), 12).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        client.delete(&status_url).send().await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+    timeout(Duration::from_secs(12), async {
+        loop {
+            let state: Value = body(client.get(&status_url).send().await.unwrap()).await;
+            if state["status"] == "cancelled" {
+                assert_eq!(state["graph_available"], true);
+                break;
+            }
+            assert_eq!(state["status"], "cancelling", "{state}");
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let response = start(site.clone(), 12).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let status_url = format!("{base}{}", response.headers()["location"].to_str().unwrap());
+    let state: Value = body(response).await;
+    let id = state["id"].as_str().unwrap();
+    assert_eq!(state["status"], "running");
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let state: Value = body(client.get(&status_url).send().await.unwrap()).await;
+            if state["status"] == "completed" {
+                assert_eq!(state["graph_available"], true);
+                assert!(state["coverage"]["pages_rendered"].as_u64().unwrap() >= 4);
+                break;
+            }
+            assert_eq!(state["status"], "running", "{state}");
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let summary = client
+        .get(format!("{base}/v1/summary"))
+        .query(&[("scan_id", id)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(summary.status(), StatusCode::OK);
+    let summary: Value = body(summary).await;
+    assert_eq!(summary["seed"], format!("{site}/"));
+
+    let node = client
+        .get(format!("{base}/v1/node"))
+        .query(&[
+            ("scan_id", id),
+            ("id", "/"),
+            ("relation", "calls_endpoint"),
+            ("limit", "1"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(node.status(), StatusCode::OK);
+    let node = body(node).await;
+    assert_eq!(node["total"], 2);
+    assert_eq!(node["next_offset"], 1);
+    assert_eq!(node["connections"][0]["evidence"], "observed");
+    assert_eq!(node["connections"][0]["status"], 200);
+
+    let data: Value = body(
+        client
+            .get(format!("{base}/v1/graph"))
+            .query(&[("scan_id", id)])
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(data["schema_version"], 1);
+    assert!(
+        data["nodes"]
+            .as_object()
+            .unwrap()
+            .contains_key(&format!("page:{site}/"))
+    );
+
+    let invalid = client
+        .get(format!("{base}/v1/search"))
+        .query(&[("limit", "0")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body(invalid).await["error"]["code"], "invalid_parameters");
+    assert_eq!(
+        client
+            .get(format!("{base}/v1/scans"))
+            .header("host", "example.com")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        start(site, 1)
+            .header("origin", "https://example.com")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    server.kill().await.unwrap();
+}
+
+async fn body(response: reqwest::Response) -> serde_json::Value {
+    serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+}
+
 fn answer(mut stream: TcpStream, site: &str, port: u16, paths: &Mutex<Vec<String>>) {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -153,6 +329,9 @@ fn answer(mut stream: TcpStream, site: &str, port: u16, paths: &Mutex<Vec<String
         return;
     };
     paths.lock().unwrap().push(path.to_owned());
+    if path == "/slow" {
+        thread::sleep(Duration::from_secs(3));
+    }
     for line in reader.lines().map_while(Result::ok) {
         if line.is_empty() {
             break;

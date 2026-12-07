@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -14,14 +15,15 @@ const MAX_EDGES: usize = 500_000;
 
 #[derive(Serialize)]
 pub struct Graph {
-    schema_version: u32,
+    pub(crate) schema_version: u32,
     pub seed: String,
     pub coverage: Coverage,
-    nodes: BTreeMap<String, Node>,
-    edges: BTreeSet<Edge>,
+    pub(crate) nodes: BTreeMap<String, Node>,
+    pub(crate) edges: BTreeSet<Edge>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Coverage {
     pub pages_attempted: usize,
     pub pages_rendered: usize,
@@ -35,30 +37,30 @@ pub struct Coverage {
     pub elapsed_ms: u128,
 }
 
-#[derive(Serialize)]
-struct Node {
-    kind: &'static str,
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Node {
+    pub(crate) kind: Cow<'static, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
-    #[serde(skip_serializing_if = "Value::is_null")]
-    details: Value,
+    pub(crate) url: Option<String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub(crate) details: Value,
 }
 
-#[derive(Eq, Ord, PartialEq, PartialOrd, Serialize)]
-struct Edge {
-    from: String,
-    to: String,
-    relation: &'static str,
+#[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(crate) struct Edge {
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) relation: Cow<'static, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    label: Option<String>,
+    pub(crate) label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    resource_type: Option<String>,
+    pub(crate) resource_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    status: Option<u16>,
+    pub(crate) status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    mime: Option<String>,
+    pub(crate) mime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    failure: Option<String>,
+    pub(crate) failure: Option<String>,
 }
 
 impl Graph {
@@ -78,8 +80,14 @@ impl Graph {
                 node.details = details;
             }
         } else if self.nodes.len() < MAX_NODES {
-            self.nodes
-                .insert(id.to_owned(), Node { kind, url, details });
+            self.nodes.insert(
+                id.to_owned(),
+                Node {
+                    kind: Cow::Borrowed(kind),
+                    url,
+                    details,
+                },
+            );
         } else {
             self.coverage.graph_limit_reached = true;
         }
@@ -117,7 +125,7 @@ impl Graph {
             self.edges.insert(Edge {
                 from: from.to_owned(),
                 to: to.to_owned(),
-                relation,
+                relation: Cow::Borrowed(relation),
                 label,
                 resource_type: request.map(|r| r.kind.clone()),
                 status: request.and_then(|r| r.status),

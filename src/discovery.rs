@@ -1,12 +1,13 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Read;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::GzDecoder;
 use reqwest::{Client, StatusCode};
 use tokio::time::{Instant, timeout_at};
-use url::Url;
+use url::{Host, Url};
 
 use crate::scope::{AGENT, public_url, resolve};
 
@@ -37,9 +38,13 @@ pub struct Sitemap {
     pub pages: Vec<Url>,
 }
 
-pub async fn discover(seed: &Url, timeout: Duration) -> Result<Discovery> {
+pub async fn discover(
+    seed: &Url,
+    timeout: Duration,
+    addrs: Option<&[SocketAddr]>,
+) -> Result<Discovery> {
     let origin = seed.origin();
-    let client = Client::builder()
+    let mut builder = Client::builder()
         .user_agent(AGENT)
         .timeout(timeout.min(Duration::from_secs(8)))
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
@@ -52,8 +57,14 @@ pub async fn discover(seed: &Url, timeout: Duration) -> Result<Discovery> {
             } else {
                 attempt.stop()
             }
-        }))
-        .build()?;
+        }));
+    if let Some(addrs) = addrs {
+        builder = builder.no_proxy();
+        if let Some(Host::Domain(host)) = seed.host() {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+    }
+    let client = builder.build()?;
     let robots_url = seed.join("/robots.txt")?;
     let cutoff = Instant::now() + Duration::from_secs(25);
     let (robots, body) = get(&client, robots_url, cutoff).await;
