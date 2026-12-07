@@ -135,19 +135,20 @@ impl Browser {
         let target = cdp
             .call("Target.createTarget", json!({"url":"about:blank"}))
             .await?;
-        let attached = cdp
-            .call(
-                "Target.attachToTarget",
-                json!({"targetId":target["targetId"],"flatten":true}),
-            )
-            .await?;
-        cdp.session = Some(
-            attached["sessionId"]
-                .as_str()
-                .context("missing CDP session")?
-                .to_owned(),
-        );
-        cdp.call("Page.enable", json!({})).await?;
+        if cdp.session.is_none() {
+            let attached = cdp
+                .call(
+                    "Target.attachToTarget",
+                    json!({"targetId":target["targetId"],"flatten":true}),
+                )
+                .await?;
+            cdp.session = Some(
+                attached["sessionId"]
+                    .as_str()
+                    .context("missing CDP session")?
+                    .to_owned(),
+            );
+        }
         cdp.call("Network.enable", json!({})).await?;
         cdp.call(
             "Fetch.enable",
@@ -172,7 +173,7 @@ impl Browser {
                 break;
             }
         }
-        let result = cdp
+        let mut result = cdp
             .call(
                 "Runtime.evaluate",
                 json!({
@@ -185,7 +186,7 @@ impl Browser {
             "rendered DOM extraction raised a JavaScript exception"
         );
         cdp.render.snapshot = Some(
-            serde_json::from_value(result["result"]["value"].clone())
+            serde_json::from_value(result["result"]["value"].take())
                 .context("decode rendered DOM")?,
         );
         let _ = cdp.wire.close(None).await;
@@ -288,13 +289,13 @@ impl Session<'_> {
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.send(method, params).await?;
         loop {
-            let message = self.read().await?;
+            let mut message = self.read().await?;
             if message["id"].as_u64() == Some(id) {
                 if let Some(error) = message.get("error") {
                     let code = error["code"].as_i64().unwrap_or_default();
                     bail!("{method} failed (CDP {code})");
                 }
-                return Ok(message["result"].clone());
+                return Ok(message["result"].take());
             }
             self.event(&message).await?;
         }
@@ -305,6 +306,10 @@ impl Session<'_> {
         let id = params["requestId"].as_str().unwrap_or_default();
         let kind = params["type"].as_str().unwrap_or("Other");
         match message["method"].as_str().unwrap_or_default() {
+            "Target.attachedToTarget" if self.session.is_none() => {
+                self.session = params["sessionId"].as_str().map(str::to_owned);
+                Ok(false)
+            }
             "Fetch.requestPaused" => {
                 let allowed = params["request"]["method"].as_str() == Some("GET")
                     && parse_url(&params["request"]["url"])
