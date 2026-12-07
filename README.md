@@ -1,14 +1,41 @@
 # Obscura Webmap
 
-A Rust CLI that uses Obscura to map a web app. It records rendered pages, links, forms, assets, and background API requests in a graph that agents can read.
+Obscura Webmap is a Rust web crawler for AI agents. It renders JavaScript with Obscura and maps pages, navigation, form inputs, assets, and background API requests into a queryable JSON graph.
 
-## Run
+## Quick start
 
-Install [Obscura v0.2.8](https://github.com/h4ckf0r0day/obscura/releases/tag/v0.2.8) and put it on your PATH, or pass `--obscura /path/to/obscura`.
+Install Rust 1.86 or later and put [Obscura v0.2.8](https://github.com/h4ckf0r0day/obscura/releases/tag/v0.2.8) on your PATH.
 
 ```sh
+git clone https://github.com/StasonJatham/obscura-webmap.git
+cd obscura-webmap
 cargo build --release --locked
 ./target/release/obscura-webmap serve
 ```
 
-The local API can start, monitor, cancel, and query crawls. [Agent skill](.agents/skills/obscura-webmap/SKILL.md) · [REST API](.agents/skills/obscura-webmap/references/rest-api.md) · [CLI queries](docs/agent-queries.md)
+## Usage
+
+Start a crawl through the local REST API and use its ID to check progress. These examples use `curl` and `jq`.
+
+```sh
+base=http://127.0.0.1:8787
+scan_id=$(curl -fsS "$base/v1/scans" -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com/","max_pages":1}' | jq -er .id)
+curl -fsS "$base/v1/scans/$scan_id"
+
+# Once the scan is completed, inspect the root page and its connections.
+curl -fsSG "$base/v1/node" --data-urlencode "scan_id=$scan_id" --data-urlencode 'id=/'
+```
+
+Agents can search the graph, trace where an API call was observed, or download the full JSON. [REST API](.agents/skills/obscura-webmap/references/rest-api.md) · [Agent skill](.agents/skills/obscura-webmap/SKILL.md) · [CLI queries](docs/agent-queries.md)
+
+## Benchmarks
+
+- The crawler rendered 16 Books to Scrape pages in 13.38 s with four concurrent renders on macOS ARM64.
+- Warm loopback queries against a saved 3.1 MB graph had a p95 of 0.15–0.44 ms.
+
+[Benchmark methodology](docs/benchmarks.md)
+
+## License
+
+[MIT](LICENSE)

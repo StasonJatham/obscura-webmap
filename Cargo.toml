@@ -3,7 +3,8 @@ name = "obscura-webmap"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.86"
-description = "Map a web application as seen by Obscura"
+description = "Rust web crawler for AI agents. Render JavaScript with Obscura, capture background API calls, and query website graphs through a REST API."
+license = "MIT"
 
 [dependencies]
 anyhow = "1"
