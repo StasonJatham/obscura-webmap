@@ -8,7 +8,8 @@ Install [Obscura v0.2.8](https://github.com/h4ckf0r0day/obscura/releases/tag/v0.
 
 ```sh
 cargo build --release --locked
-./target/release/obscura-webmap https://example.com/ --output graph.json --dot graph.dot
+./target/release/obscura-webmap https://example.com/ --output graph.json
+./target/release/obscura-webmap query graph.json summary
 ```
 
-The crawler follows rendered links and sitemaps on the seed's origin. The JSON graph contains `nodes`, `edges`, and `coverage`. Coverage reflects what the browser sees during page loads. Use `--help` for crawl settings or `dot -Tsvg graph.dot -o graph.svg` to visualize the graph with Graphviz.
+Agents can use `query search` to find nodes and `query node` to follow their relationships. Queries work offline against saved graphs. [Agent query reference](docs/agent-queries.md)

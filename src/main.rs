@@ -1,6 +1,7 @@
 mod browser;
 mod discovery;
 mod graph;
+mod query;
 mod scope;
 
 use std::collections::{HashSet, VecDeque};
@@ -23,10 +24,28 @@ use scope::web_url;
 const FRONTIER_LIMIT: usize = 100_000;
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about,
+    subcommand_negates_reqs = true,
+    args_conflicts_with_subcommands = true
+)]
 struct Args {
-    #[arg(value_name = "URL")]
-    seed: Url,
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    crawl: CrawlArgs,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    Query(query::Args),
+}
+
+#[derive(clap::Args)]
+struct CrawlArgs {
+    #[arg(value_name = "URL", required = true)]
+    seed: Option<Url>,
     #[arg(long, default_value = "obscura")]
     obscura: PathBuf,
     #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u32).range(1..=100_000))]
@@ -51,8 +70,18 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let seed =
-        web_url(args.seed.clone()).context("seed must be an HTTP(S) URL without user info")?;
+    if let Some(Command::Query(query)) = args.command {
+        let code = query::run(query)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+    let args = args.crawl;
+    let seed = args
+        .seed
+        .and_then(web_url)
+        .context("seed must be an HTTP(S) URL without user info")?;
     if args.output.is_some() && args.output == args.dot {
         bail!("JSON and DOT output need distinct file paths");
     }
