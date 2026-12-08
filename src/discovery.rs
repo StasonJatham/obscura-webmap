@@ -9,7 +9,7 @@ use reqwest::{Client, StatusCode};
 use tokio::time::{Instant, timeout_at};
 use url::{Host, Url};
 
-use crate::scope::{AGENT, public_url, resolve};
+use crate::scope::{AGENT, path_note, public_url, resolve};
 
 const MAX_SITEMAPS: usize = 64;
 const MAX_LISTED_PAGES: usize = 100_000;
@@ -52,6 +52,7 @@ pub async fn discover(
                 && attempt.url().origin() == origin
                 && attempt.url().username().is_empty()
                 && attempt.url().password().is_none()
+                && path_note(attempt.url()).is_none()
             {
                 attempt.follow()
             } else {
@@ -111,6 +112,10 @@ pub async fn discover(
                 discovered.sitemap_links.insert((parent, url.clone()));
             }
             if url.origin() != seed.origin() || !seen.insert(url.clone()) {
+                continue;
+            }
+            if path_note(&url).is_some() {
+                discovered.omitted_entries += 1;
                 continue;
             }
             if seen.len() > MAX_SITEMAPS || Instant::now() >= cutoff {

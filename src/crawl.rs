@@ -12,6 +12,7 @@ use url::Url;
 use crate::browser::Browser;
 use crate::discovery::discover;
 use crate::graph::{Coverage, Graph};
+use crate::scope::path_note;
 
 const FRONTIER_LIMIT: usize = 100_000;
 const DEFAULT_PAGES: u32 = 250;
@@ -144,6 +145,11 @@ fn enqueue(url: Url, queue: &mut VecDeque<Url>, seen: &mut HashSet<Url>, graph: 
     if seen.len() >= FRONTIER_LIMIT {
         graph.coverage.urls_omitted += usize::from(!seen.contains(&url));
     } else if seen.insert(url.clone()) {
-        queue.push_back(url);
+        if path_note(&url).is_some() {
+            graph.page(&url);
+            graph.coverage.urls_omitted += 1;
+        } else {
+            queue.push_back(url);
+        }
     }
 }

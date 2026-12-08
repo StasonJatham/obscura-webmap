@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::browser::{Headers, Render, Request, header_bytes};
 use crate::discovery::{Discovery, Source};
-use crate::scope::{UrlParameter, public_url, resolve, url_parameters};
+use crate::scope::{PathNote, UrlParameter, path_note, public_url, resolve, url_parameters};
 
 const MAX_NODES: usize = 250_000;
 const MAX_EDGES: usize = 500_000;
@@ -50,9 +50,11 @@ pub(crate) struct Node {
     pub(crate) details: Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) url_parameters: Vec<UrlParameter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) path_note: Option<PathNote>,
 }
 
-#[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct Edge {
     pub(crate) from: String,
     pub(crate) to: String,
@@ -85,12 +87,22 @@ impl Graph {
         }
     }
 
-    fn node(&mut self, id: &str, kind: &'static str, url: Option<String>, details: Value) {
+    fn node(
+        &mut self,
+        id: &str,
+        kind: &'static str,
+        resource: Option<(&Url, String)>,
+        details: Value,
+    ) {
         if let Some(node) = self.nodes.get_mut(id) {
             if !details.is_null() {
                 node.details = details;
             }
         } else if self.nodes.len() < MAX_NODES {
+            let (path_note, url) = match resource {
+                Some((original, public)) => (path_note(original), Some(public)),
+                None => (None, None),
+            };
             self.nodes.insert(
                 id.to_owned(),
                 Node {
@@ -98,6 +110,7 @@ impl Graph {
                     url_parameters: url.as_deref().map_or_else(Vec::new, url_parameters),
                     url,
                     details,
+                    path_note,
                 },
             );
         } else {
@@ -110,17 +123,22 @@ impl Graph {
     }
 
     fn resource(&mut self, kind: &'static str, url: &Url, details: Value) -> String {
-        let url = public_url(url);
-        let id = format!("{kind}:{url}");
-        self.node(&id, kind, Some(url), details);
+        let public = public_url(url);
+        let id = format!("{kind}:{public}");
+        self.node(&id, kind, Some((url, public)), details);
         id
     }
 
     fn endpoint(&mut self, method: &str, url: &Url) -> String {
-        let url = public_url(url);
-        let id = format!("endpoint:{method} {url}");
+        let public = public_url(url);
+        let id = format!("endpoint:{method} {public}");
         if !self.nodes.contains_key(&id) {
-            self.node(&id, "endpoint", Some(url), json!({"method":method}));
+            self.node(
+                &id,
+                "endpoint",
+                Some((url, public)),
+                json!({"method":method}),
+            );
         }
         id
     }

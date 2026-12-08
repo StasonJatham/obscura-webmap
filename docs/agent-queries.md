@@ -2,6 +2,20 @@
 
 Use the saved graph as a local lookup. Each command returns one JSON object with `schema_version: 1`. Queries read version 1 graph files.
 
+## Add local source findings
+
+Run the project's ESLint configuration against its JavaScript source with `--format json`. Enable `no-eval`, `no-implied-eval`, `no-new-func`, or the Mozilla plugin's `no-unsanitized/method` and `no-unsanitized/property` rules for the patterns you want to review. [ESLint JSON formatter](https://eslint.org/docs/latest/use/formatters/#json) · [Mozilla DOM lint rules](https://github.com/mozilla/eslint-plugin-no-unsanitized)
+
+```sh
+obscura-webmap annotate graph.json --project-root . --eslint-report eslint.json > reviewed.json
+obscura-webmap query reviewed.json search --kind code_sink
+obscura-webmap serve reviewed.json
+```
+
+The import records rule IDs, severity, and project-relative file locations as source-review evidence. Search for `git_metadata` or `environment_file` to find notes attached to URL references in a fresh crawl.
+
+## Explore a graph
+
 ```sh
 obscura-webmap query graph.json summary
 obscura-webmap query graph.json search 'email' --kind input --limit 5

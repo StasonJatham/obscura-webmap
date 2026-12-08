@@ -795,6 +795,7 @@ dependencies = [
  "clap",
  "flate2",
  "futures-util",
+ "percent-encoding",
  "reqwest",
  "roxmltree",
  "serde",

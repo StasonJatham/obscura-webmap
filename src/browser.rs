@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use url::Url;
 
-use crate::scope::{AGENT, public_url, sensitive_name, web_url};
+use crate::scope::{AGENT, path_note, public_url, sensitive_name, web_url};
 
 const MAX_REQUESTS: usize = 2000;
 
@@ -342,8 +342,9 @@ impl Session<'_> {
             }
             "Fetch.requestPaused" => {
                 let allowed = params["request"]["method"].as_str() == Some("GET")
-                    && parse_url(&params["request"]["url"])
-                        .is_some_and(|url| url.origin() == self.origin);
+                    && parse_url(&params["request"]["url"]).is_some_and(|url| {
+                        url.origin() == self.origin && path_note(&url).is_none()
+                    });
                 if allowed {
                     self.send("Fetch.continueRequest", json!({"requestId":id}))
                         .await?;

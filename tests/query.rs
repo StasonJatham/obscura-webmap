@@ -97,3 +97,75 @@ fn queries_saved_graph_with_bounded_agent_context() {
     let error = run(&["node", "/missing"], 2);
     assert_eq!(error["error"]["code"], "node_not_found");
 }
+
+#[test]
+fn attaches_local_eslint_findings_without_source_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let graph = root.join("graph.json");
+    let report = root.join("eslint.json");
+    let entry = "page:https://example.com/";
+    std::fs::write(
+        &graph,
+        json!({
+            "schema_version":1,"seed":"https://example.com/","coverage":{},"edges":[],
+            "nodes":{(entry):{"kind":"page","url":"https://example.com/"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let finding = json!({"ruleId":"no-unsanitized/property","line":4,"column":6,"severity":2,
+        "message":"fixture message not needed in a graph"});
+    std::fs::write(
+        &report,
+        json!([
+            {"filePath":root.join("src/render.js"),"source":"fixture source not needed in a graph",
+             "messages":[finding, finding, {"ruleId":"semi","line":2,"column":1,"severity":2}]},
+            {"filePath":"../unrelated.js","messages":[finding]}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let annotate = || {
+        Command::new(env!("CARGO_BIN_EXE_obscura-webmap"))
+            .arg("annotate")
+            .arg(&graph)
+            .arg("--eslint-report")
+            .arg(&report)
+            .arg("--project-root")
+            .arg(&root)
+            .output()
+            .unwrap()
+    };
+    let output = annotate();
+    assert!(output.status.success(), "{output:?}");
+    let annotated = String::from_utf8(output.stdout).unwrap();
+    assert!(!annotated.contains("fixture "));
+    assert!(!annotated.contains(root.to_str().unwrap()));
+    let sink = "code_sink:src/render.js:4:6:no-unsanitized/property";
+    let data: Value = serde_json::from_str(&annotated).unwrap();
+    assert_eq!(data["nodes"].as_object().unwrap().len(), 2);
+    assert_eq!(data["nodes"][sink]["details"]["tool"], "eslint");
+    assert_eq!(
+        data["nodes"][sink]["details"]["rule"],
+        "no-unsanitized/property"
+    );
+    assert_eq!(
+        data["edges"],
+        json!([{"from":entry,"to":sink,"relation":"has_source_finding"}])
+    );
+
+    std::fs::write(&graph, &annotated).unwrap();
+    assert_eq!(annotate().stdout, annotated.as_bytes());
+    let output = Command::new(env!("CARGO_BIN_EXE_obscura-webmap"))
+        .arg("query")
+        .arg(&graph)
+        .args(["node", "/", "--relation", "has_source_finding"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["connections"][0]["evidence"], "source_review");
+    assert_eq!(data["connections"][0]["node"]["file"], "src/render.js");
+}

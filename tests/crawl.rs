@@ -133,6 +133,16 @@ fn maps_rendered_app_and_network() {
     edge(&root, "host:127.0.0.1", "accesses_host");
     edge(&root, "host:localhost", "accesses_host");
     assert!(!nodes.contains_key("host:declared.invalid"));
+    let git = format!("page:{site}/.git/");
+    let env = format!("page:{site}/%2Eenv.local");
+    edge(&root, &git, "links_to");
+    edge(&root, &env, "links_to");
+    assert_eq!(nodes[&git]["path_note"], "git_metadata");
+    assert_eq!(nodes[&env]["path_note"], "environment_file");
+    assert_eq!(
+        nodes[&format!("sitemap:{site}/.env.sitemap")]["path_note"],
+        "environment_file"
+    );
     assert_eq!(
         edge(
             &root,
@@ -162,6 +172,12 @@ fn maps_rendered_app_and_network() {
         "declares_action",
     );
     let requests = paths.lock().unwrap();
+    assert!(
+        !requests.iter().any(|path| path.starts_with("/.git/")
+            || path.starts_with("/.env")
+            || path.starts_with("/%2Eenv")),
+        "{requests:?}"
+    );
     assert!(
         !requests.iter().any(|request| matches!(
             request.as_str(),
@@ -431,6 +447,7 @@ fn answer(mut stream: TcpStream, site: &str, port: u16, paths: &Mutex<Vec<String
             <output id="total" role="status" aria-label="Order total"></output>
             <a href="/client-route?sort=1&amp;sort=2#/view?token=fixture-fragment-value">Route parameters</a>
             <a href="https://declared.invalid/never">Declared only</a>
+            <a href="/.git/">Repository reference</a><a href="/%2Eenv.local">Local environment reference</a>
             <link rel="stylesheet" href="http://localhost:{port}/embedded.css">
             <a href="/redirect">Outside redirect</a><script src="/app.js"></script></main>"#).into_bytes()),
         "/app.js" => ("200 OK", "application/javascript", String::new(), br#"
@@ -454,7 +471,7 @@ fn answer(mut stream: TcpStream, site: &str, port: u16, paths: &Mutex<Vec<String
             "200 OK", "text/html", String::new(),
             format!("<title>Outside</title><a href='{site}/outside-child'>Outside link</a>").into_bytes(),
         ),
-        "/robots.txt" => ("200 OK", "text/plain", String::new(), format!("User-agent: *\nDisallow: /catalog-only\nDisallow: /hint-only\nSitemap: {site}/index.xml\n").into_bytes()),
+        "/robots.txt" => ("200 OK", "text/plain", String::new(), format!("User-agent: *\nDisallow: /catalog-only\nDisallow: /hint-only\nSitemap: {site}/index.xml\nSitemap: {site}/.env.sitemap\n").into_bytes()),
         "/index.xml" => ("200 OK", "application/xml", String::new(), format!("<sitemapindex xmlns='http://www.sitemaps.org/schemas/sitemap/0.9'><sitemap><loc>{site}/nested.xml.gz</loc></sitemap></sitemapindex>").into_bytes()),
         "/nested.xml.gz" => {
             let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());

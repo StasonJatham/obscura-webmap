@@ -1,7 +1,43 @@
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use url::{Url, form_urlencoded};
 
 pub const AGENT: &str = "ObscuraWebMap/0.1";
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PathNote {
+    GitMetadata,
+    EnvironmentFile,
+}
+
+impl PathNote {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::GitMetadata => "git_metadata",
+            Self::EnvironmentFile => "environment_file",
+        }
+    }
+}
+
+pub(crate) fn path_note(url: &Url) -> Option<PathNote> {
+    percent_decode_str(url.path())
+        .decode_utf8_lossy()
+        .split('/')
+        .find_map(|part| {
+            if part.eq_ignore_ascii_case(".git") {
+                Some(PathNote::GitMetadata)
+            } else if part.eq_ignore_ascii_case(".env")
+                || part
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env."))
+            {
+                Some(PathNote::EnvironmentFile)
+            } else {
+                None
+            }
+        })
+}
 
 pub fn web_url(mut url: Url) -> Option<Url> {
     if !matches!(url.scheme(), "http" | "https")

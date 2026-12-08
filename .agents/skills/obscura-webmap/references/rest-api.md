@@ -32,6 +32,8 @@ Use the completed scan's `scan_id` as a query parameter. A preloaded graph is se
 | URL parameters | `node.url_parameters` preserves order, repeated names and blank values in the URL query and hash-route query. `node.details.declared_url_parameters` lists path and query fields from OpenAPI. |
 | Inputs and outputs | `contains_form`, `contains_input`, and `contains_output`. The graph includes native fields, eligible ARIA controls, editable regions, and declared output or live-status regions. |
 | Accessed hosts | `kind=host` and the response-backed `accesses_host` and `served_by` relationships. `attempts_host` indicates an attempt without a recorded HTTP response. |
+| Configuration-related paths | `path_note` on existing URL nodes. Search for `git_metadata` or `environment_file`. The crawler skips automatic document and metadata requests to these paths. |
+| Source findings | `kind=code_sink` or `has_source_finding` on the entry page of an annotated graph. The `source_review` evidence includes the ESLint rule and project-relative location. |
 
 Header values are limited to 2 KiB, header sets to about 8 KiB per direction, and aggregate header storage to about 32 MiB per graph. Check `pages_truncated` and `header_limit_reached` for truncation. Coverage reflects the rendered states and events exposed by Obscura.
 

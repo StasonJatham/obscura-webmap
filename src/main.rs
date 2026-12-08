@@ -4,6 +4,7 @@ mod crawl;
 mod discovery;
 mod graph;
 mod query;
+mod review;
 mod scope;
 
 use std::fs::File;
@@ -32,6 +33,7 @@ struct Args {
 
 #[derive(clap::Subcommand)]
 enum Command {
+    Annotate(review::Args),
     Query(query::Args),
     Serve(api::Args),
 }
@@ -59,6 +61,7 @@ struct CrawlArgs {
 async fn main() -> Result<()> {
     let args = Args::parse();
     match args.command {
+        Some(Command::Annotate(review)) => return review::run(review),
         Some(Command::Query(query)) => {
             let code = query::run(query)?;
             if code != 0 {

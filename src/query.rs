@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufReader, Write};
@@ -10,6 +11,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::graph::{Coverage, Edge, Graph, Node};
+use crate::review::Finding;
 use crate::scope::{public_url, resolve};
 
 #[derive(clap::Args)]
@@ -155,6 +157,33 @@ impl SavedGraph {
             }
             adjacency
         });
+    }
+
+    pub(crate) fn add_source_finding(&mut self, finding: Finding<'_>) {
+        let id = format!(
+            "code_sink:{}:{}:{}:{}",
+            finding.file, finding.line, finding.column, finding.rule
+        );
+        let previous = self.nodes.insert(
+            id.clone(),
+            Node {
+                kind: Cow::Borrowed("code_sink"),
+                url: None,
+                details: json!(finding),
+                url_parameters: Vec::new(),
+                path_note: None,
+            },
+        );
+        let entry = format!("page:{}", self.seed);
+        if previous.is_none() && self.nodes.contains_key(&entry) {
+            let _ = self.adjacency.take();
+            self.edges.push(Edge {
+                from: entry,
+                to: id,
+                relation: Cow::Borrowed("has_source_finding"),
+                ..Edge::default()
+            });
+        }
     }
 
     fn related_edges(&self, id: &str) -> impl Iterator<Item = (usize, &Edge)> {
@@ -378,7 +407,10 @@ impl Node {
         if let Some(url) = &self.url {
             reference["url"] = json!(url);
         }
-        if let Some(label) = ["title", "label", "name", "pattern", "placeholder"]
+        if let Some(note) = self.path_note {
+            reference["path_note"] = json!(note);
+        }
+        if let Some(label) = ["title", "label", "name", "pattern", "placeholder", "rule"]
             .iter()
             .find_map(|key| {
                 self.details[*key]
@@ -388,7 +420,9 @@ impl Node {
         {
             reference["label"] = json!(clip(label, 150));
         }
-        for key in ["method", "name", "type", "required", "rendered"] {
+        for key in [
+            "method", "name", "type", "required", "rendered", "file", "line", "rule",
+        ] {
             if let Some(value) = self
                 .details
                 .get(key)
@@ -406,6 +440,7 @@ impl Node {
         }
         let matches = |value: &str| value.to_lowercase().contains(term);
         if self.url.as_deref().is_some_and(matches)
+            || self.path_note.is_some_and(|note| matches(note.as_str()))
             || [
                 "title",
                 "label",
@@ -414,6 +449,7 @@ impl Node {
                 "placeholder",
                 "type",
                 "id",
+                "rule",
             ]
             .iter()
             .any(|key| self.details[*key].as_str().is_some_and(matches))
@@ -480,6 +516,7 @@ fn priority(relation: &str) -> u8 {
 
 fn evidence(relation: &str) -> &'static str {
     match relation {
+        "has_source_finding" => "source_review",
         "calls_endpoint" | "loads_asset" | "loads_document" | "lands_on" | "accesses_host"
         | "served_by" => "observed",
         "attempts_host" => "attempted",
