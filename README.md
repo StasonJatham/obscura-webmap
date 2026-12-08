@@ -1,6 +1,6 @@
 # Obscura Webmap
 
-Obscura Webmap is a Rust web crawler for AI agents. It renders JavaScript with Obscura and maps pages, navigation, form inputs, assets, and background API requests into a queryable JSON graph.
+Obscura Webmap is a Rust web crawler for AI agents. It renders JavaScript with Obscura and maps pages, form controls, URL parameters, assets, and observed hosts and HTTP headers into a queryable JSON graph.
 
 ## Quick start
 

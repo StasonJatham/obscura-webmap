@@ -26,4 +26,13 @@ Use the completed scan's `scan_id` as a query parameter. A preloaded graph is se
 
 `id` accepts a node ID, URL, or path. URL-encode query parameter values. Separate relationship filters with commas. Direction is `incoming`, `outgoing`, or `both` (default). The default result limit is 12 and the maximum is 50. A null `next_offset` marks the final page.
 
+| To inspect | Read |
+| --- | --- |
+| Browser headers | `connections[].request_headers` and `connections[].response_headers` on network edges. Names are lowercase. Recognized credential and cookie values are redacted. Obscura supplies the available fields. |
+| URL parameters | `node.url_parameters` preserves order, repeated names and blank values in the URL query and hash-route query. `node.details.declared_url_parameters` lists path and query fields from OpenAPI. |
+| Inputs and outputs | `contains_form`, `contains_input`, and `contains_output`. The graph includes native fields, eligible ARIA controls, editable regions, and declared output or live-status regions. |
+| Accessed hosts | `kind=host` and the response-backed `accesses_host` and `served_by` relationships. `attempts_host` indicates an attempt without a recorded HTTP response. |
+
+Header values are limited to 2 KiB, header sets to about 8 KiB per direction, and aggregate header storage to about 32 MiB per graph. Check `pages_truncated` and `header_limit_reached` for truncation. Coverage reflects the rendered states and events exposed by Obscura.
+
 The API returns JSON errors for invalid parameters (HTTP 400), missing scans or nodes (404), ambiguous IDs (409, with candidates), and graphs that are not available (409). A failed scan can still have a graph. Check `graph_available` before querying.

@@ -6,12 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::browser::{Render, Request};
+use crate::browser::{Headers, Render, Request, header_bytes};
 use crate::discovery::{Discovery, Source};
-use crate::scope::{public_url, resolve};
+use crate::scope::{UrlParameter, public_url, resolve, url_parameters};
 
 const MAX_NODES: usize = 250_000;
 const MAX_EDGES: usize = 500_000;
+const MAX_HEADER_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Serialize)]
 pub struct Graph {
@@ -20,6 +21,8 @@ pub struct Graph {
     pub coverage: Coverage,
     pub(crate) nodes: BTreeMap<String, Node>,
     pub(crate) edges: BTreeSet<Edge>,
+    #[serde(skip)]
+    header_bytes: usize,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -33,6 +36,7 @@ pub struct Coverage {
     pub sitemaps_remaining: usize,
     pub pages_truncated: usize,
     pub graph_limit_reached: bool,
+    pub header_limit_reached: bool,
     pub cancelled: bool,
     pub elapsed_ms: u128,
 }
@@ -44,6 +48,8 @@ pub(crate) struct Node {
     pub(crate) url: Option<String>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub(crate) details: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) url_parameters: Vec<UrlParameter>,
 }
 
 #[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -61,6 +67,10 @@ pub(crate) struct Edge {
     pub(crate) mime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Headers::is_empty")]
+    pub(crate) request_headers: Headers,
+    #[serde(default, skip_serializing_if = "Headers::is_empty")]
+    pub(crate) response_headers: Headers,
 }
 
 impl Graph {
@@ -71,6 +81,7 @@ impl Graph {
             coverage: Coverage::default(),
             nodes: BTreeMap::new(),
             edges: BTreeSet::new(),
+            header_bytes: 0,
         }
     }
 
@@ -84,6 +95,7 @@ impl Graph {
                 id.to_owned(),
                 Node {
                     kind: Cow::Borrowed(kind),
+                    url_parameters: url.as_deref().map_or_else(Vec::new, url_parameters),
                     url,
                     details,
                 },
@@ -107,8 +119,19 @@ impl Graph {
     fn endpoint(&mut self, method: &str, url: &Url) -> String {
         let url = public_url(url);
         let id = format!("endpoint:{method} {url}");
-        self.node(&id, "endpoint", Some(url), json!({"method":method}));
+        if !self.nodes.contains_key(&id) {
+            self.node(&id, "endpoint", Some(url), json!({"method":method}));
+        }
         id
+    }
+
+    fn host_edge(&mut self, from: &str, url: &Url, relation: &'static str) {
+        let Some(host) = url.host_str() else { return };
+        let id = format!("host:{host}");
+        if !self.nodes.contains_key(&id) {
+            self.node(&id, "host", None, json!({"name":host}));
+        }
+        self.edge(from, &id, relation, None, None);
     }
 
     fn edge(
@@ -122,7 +145,21 @@ impl Graph {
         if self.edges.len() >= MAX_EDGES {
             self.coverage.graph_limit_reached = true;
         } else if self.nodes.contains_key(from) && self.nodes.contains_key(to) {
-            self.edges.insert(Edge {
+            let mut size = 0;
+            let mut request_headers = Headers::new();
+            let mut response_headers = Headers::new();
+            if let Some(request) = request {
+                let bytes = header_bytes(&request.request_headers)
+                    + header_bytes(&request.response_headers);
+                if self.header_bytes + bytes <= MAX_HEADER_BYTES {
+                    size = bytes;
+                    request_headers = request.request_headers.clone();
+                    response_headers = request.response_headers.clone();
+                } else {
+                    self.coverage.header_limit_reached = true;
+                }
+            }
+            if self.edges.insert(Edge {
                 from: from.to_owned(),
                 to: to.to_owned(),
                 relation: Cow::Borrowed(relation),
@@ -131,7 +168,11 @@ impl Graph {
                 status: request.and_then(|r| r.status),
                 mime: request.and_then(|r| r.mime.clone()),
                 failure: request.and_then(|r| r.failure.clone()),
-            });
+                request_headers,
+                response_headers,
+            }) {
+                self.header_bytes += size;
+            }
         }
     }
 
@@ -185,7 +226,18 @@ impl Graph {
         } else {
             Value::Null
         };
-        self.resource(kind, &source.url, details)
+        let id = self.resource(kind, &source.url, details);
+        let relation = if source.status.is_some() {
+            "served_by"
+        } else {
+            "attempts_host"
+        };
+        self.host_edge(
+            &id,
+            source.effective_url.as_ref().unwrap_or(&source.url),
+            relation,
+        );
+        id
     }
 
     pub fn rendered(&mut self, url: &Url, render: Render) -> Vec<Url> {
@@ -262,20 +314,45 @@ impl Graph {
                     &id,
                     "form",
                     None,
-                    json!({"name":form.name,"method":form.method}),
+                    json!({"name":form.name,"id":form.id,"method":form.method,"enctype":form.enctype}),
                 );
                 self.edge(&page, &id, "contains_form", None, None);
-                if let Some(action) = resolve(&final_url, &form.action) {
-                    let to = self.endpoint(&form.method, &action);
+                let action = (!form.action.is_empty())
+                    .then(|| resolve(&final_url, &form.action))
+                    .flatten();
+                if let Some(action) = action.as_ref().filter(|_| form.method != "DIALOG") {
+                    let to = self.endpoint(&form.method, action);
                     self.edge(&id, &to, "declares_action", None, None);
                 }
-                forms.push(id);
+                forms.push((id, action, form.method));
             }
             for (index, input) in snapshot.inputs.into_iter().enumerate() {
-                let owner = input.form.and_then(|form| forms.get(form)).unwrap_or(&page);
+                let form = input.form.and_then(|form| forms.get(form));
+                let owner = form.map_or(&page, |(id, ..)| id);
                 let id = format!("input:{page}:{index}");
-                self.node(&id, "input", None, json!(input));
+                self.node(&id, "input", None, json!(&input));
                 self.edge(owner, &id, "contains_input", None, None);
+                let Some((_, action, method)) = form.filter(|(_, _, method)| !method.is_empty())
+                else {
+                    continue;
+                };
+                let action_override = input.action_override.as_deref();
+                let method_override = input.method_override.as_deref();
+                let action = match (action_override, method_override) {
+                    (Some(url), _) if !url.is_empty() => resolve(&final_url, url).map(Cow::Owned),
+                    (None, Some(_)) => action.as_ref().map(Cow::Borrowed),
+                    _ => None,
+                };
+                let method = method_override.unwrap_or(method);
+                if let Some(action) = action.filter(|_| method != "DIALOG") {
+                    let to = self.endpoint(method, &action);
+                    self.edge(&id, &to, "declares_action", None, None);
+                }
+            }
+            for (index, output) in snapshot.outputs.into_iter().enumerate() {
+                let id = format!("output:{page}:{index}");
+                self.node(&id, "output", None, output);
+                self.edge(&page, &id, "contains_output", None, None);
             }
             self.open_api(&page, &final_url, &snapshot.raw);
         }
@@ -311,6 +388,12 @@ impl Graph {
                 ),
             };
             self.edge(&page, &to, relation, None, Some(request));
+            if request.status.is_some_and(|status| status >= 100) {
+                self.host_edge(&page, &request.url, "accesses_host");
+                self.host_edge(&to, &request.url, "served_by");
+            } else {
+                self.host_edge(&page, &request.url, "attempts_host");
+            }
         }
         discovered
     }
@@ -353,6 +436,16 @@ impl Graph {
                     "get" | "put" | "post" | "delete" | "options" | "head" | "patch" | "trace"
                 ) {
                     let to = self.endpoint(&method.to_ascii_uppercase(), &url);
+                    let parameters = declared_url_parameters(
+                        &value,
+                        operations.get("parameters"),
+                        operation.get("parameters"),
+                    );
+                    if !parameters.is_empty() {
+                        if let Some(node) = self.nodes.get_mut(&to) {
+                            node.details["declared_url_parameters"] = json!(parameters);
+                        }
+                    }
                     let label = operation["summary"]
                         .as_str()
                         .or_else(|| operation["operationId"].as_str())
@@ -385,4 +478,48 @@ impl Graph {
         }
         writeln!(out, "}}")
     }
+}
+
+fn declared_url_parameters(
+    document: &Value,
+    path: Option<&Value>,
+    operation: Option<&Value>,
+) -> Vec<Value> {
+    let mut parameters = BTreeMap::new();
+    for entries in [path, operation]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+    {
+        for entry in entries.iter().take(128) {
+            let entry = if let Some(reference) = entry["$ref"].as_str() {
+                let Some(target) = reference
+                    .strip_prefix('#')
+                    .filter(|path| path.starts_with('/'))
+                    .and_then(|path| document.pointer(path))
+                else {
+                    continue;
+                };
+                target
+            } else {
+                entry
+            };
+            let Some(name) = entry["name"]
+                .as_str()
+                .filter(|name| !name.is_empty() && name.len() <= 256)
+            else {
+                continue;
+            };
+            let Some(location @ ("path" | "query")) = entry["in"].as_str() else {
+                continue;
+            };
+            parameters.insert(
+                (location, name),
+                entry["required"].as_bool().unwrap_or(location == "path"),
+            );
+        }
+    }
+    parameters.into_iter().map(|((location, name), required)| {
+        json!({"location":location,"name":name,"required":required})
+    }).collect()
 }

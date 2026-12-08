@@ -314,6 +314,12 @@ impl SavedGraph {
                         result[key] = value;
                     }
                 }
+                if !edge.request_headers.is_empty() {
+                    result["request_headers"] = json!(edge.request_headers);
+                }
+                if !edge.response_headers.is_empty() {
+                    result["response_headers"] = json!(edge.response_headers);
+                }
 
                 result
             })
@@ -322,6 +328,9 @@ impl SavedGraph {
         let mut detail = node.reference(id);
         if !node.details.is_null() {
             detail["details"] = node.compact_details();
+        }
+        if !node.url_parameters.is_empty() {
+            detail["url_parameters"] = json!(node.url_parameters);
         }
         (
             json!({
@@ -408,6 +417,10 @@ impl Node {
             ]
             .iter()
             .any(|key| self.details[*key].as_str().is_some_and(matches))
+            || self
+                .url_parameters
+                .iter()
+                .any(|parameter| matches(&parameter.name))
         {
             return Some(1);
         }
@@ -458,7 +471,7 @@ fn excerpt<'a>(text: &'a str, term: &str) -> &'a str {
 fn priority(relation: &str) -> u8 {
     match relation {
         "calls_endpoint" | "declares_action" | "declares_operation" => 0,
-        "contains_form" | "contains_input" => 1,
+        "contains_form" | "contains_input" | "contains_output" => 1,
         "links_to" | "embeds_page" | "lands_on" | "links_api_description" => 2,
         "loads_asset" | "declares_asset" => 4,
         _ => 3,
@@ -467,7 +480,9 @@ fn priority(relation: &str) -> u8 {
 
 fn evidence(relation: &str) -> &'static str {
     match relation {
-        "calls_endpoint" | "loads_asset" | "loads_document" | "lands_on" => "observed",
+        "calls_endpoint" | "loads_asset" | "loads_document" | "lands_on" | "accesses_host"
+        | "served_by" => "observed",
+        "attempts_host" => "attempted",
         "declares_action" | "declares_asset" | "declares_operation" | "declares_path_hint" => {
             "declared"
         }

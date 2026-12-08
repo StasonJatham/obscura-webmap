@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use url::Url;
 
-use crate::scope::{AGENT, web_url};
+use crate::scope::{AGENT, public_url, sensitive_name, web_url};
 
 const MAX_REQUESTS: usize = 2000;
 
@@ -213,6 +213,7 @@ pub struct Snapshot {
     pub assets: Vec<Reference>,
     pub forms: Vec<Form>,
     pub inputs: Vec<Input>,
+    pub outputs: Vec<Value>,
     pub raw: String,
     pub truncated: bool,
 }
@@ -229,6 +230,8 @@ pub struct Form {
     pub action: String,
     pub method: String,
     pub name: String,
+    pub id: String,
+    pub enctype: String,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -241,8 +244,18 @@ pub struct Input {
     pub label: String,
     pub placeholder: String,
     pub required: bool,
+    pub disabled: bool,
+    pub read_only: bool,
+    pub multiple: bool,
+    pub editable: bool,
     pub form: Option<usize>,
+    #[serde(skip_serializing)]
+    pub action_override: Option<String>,
+    #[serde(skip_serializing)]
+    pub method_override: Option<String>,
 }
+
+pub type Headers = BTreeMap<String, String>;
 
 pub struct Request {
     pub url: Url,
@@ -251,6 +264,23 @@ pub struct Request {
     pub status: Option<u16>,
     pub mime: Option<String>,
     pub failure: Option<String>,
+    pub request_headers: Headers,
+    pub response_headers: Headers,
+}
+
+impl Request {
+    fn response(&mut self, response: &Value) -> bool {
+        self.status = status(&response["status"]);
+        self.mime = response["mimeType"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        capture_headers(
+            &mut self.request_headers,
+            &response["requestHeaders"],
+            &self.url,
+        ) | capture_headers(&mut self.response_headers, &response["headers"], &self.url)
+    }
 }
 
 struct Session<'a> {
@@ -327,20 +357,36 @@ impl Session<'_> {
                 Ok(true)
             }
             "Network.requestWillBeSent" => {
+                let request = &params["request"];
                 if let Some(index) = self.requests.get(id).copied() {
                     let previous = &mut self.render.requests[index];
-                    if let Some(status) = status(&params["redirectResponse"]["status"]) {
-                        previous.status = Some(status);
-                    } else if parse_url(&params["request"]["url"]).as_ref() == Some(&previous.url) {
+                    if params["redirectResponse"].is_object() {
+                        self.render.truncated |= previous.response(&params["redirectResponse"]);
+                    } else if request["url"].as_str() == Some(previous.url.as_str())
+                        || parse_url(&request["url"]).as_ref() == Some(&previous.url)
+                    {
+                        self.render.truncated |= capture_headers(
+                            &mut previous.request_headers,
+                            &request["headers"],
+                            &previous.url,
+                        );
                         return Ok(true);
                     }
                 }
-                self.insert(
+                let index = self.insert(
                     id,
-                    &params["request"]["url"],
+                    &request["url"],
                     kind,
-                    params["request"]["method"].as_str().unwrap_or("GET"),
+                    request["method"].as_str().unwrap_or("GET"),
                 );
+                if let Some(index) = index {
+                    let entry = &mut self.render.requests[index];
+                    self.render.truncated |= capture_headers(
+                        &mut entry.request_headers,
+                        &request["headers"],
+                        &entry.url,
+                    );
+                }
                 Ok(true)
             }
             "Network.responseReceived" => {
@@ -353,12 +399,7 @@ impl Session<'_> {
                     .filter(|&i| Some(&self.render.requests[i].url) == url.as_ref())
                     .or_else(|| self.insert(id, &response["url"], kind, "UNKNOWN"));
                 if let Some(index) = index {
-                    let entry = &mut self.render.requests[index];
-                    entry.status = status(&response["status"]);
-                    entry.mime = response["mimeType"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
+                    self.render.truncated |= self.render.requests[index].response(response);
                 }
                 Ok(true)
             }
@@ -393,10 +434,67 @@ impl Session<'_> {
             status: None,
             mime: None,
             failure: None,
+            request_headers: Headers::new(),
+            response_headers: Headers::new(),
         });
         self.requests.insert(id.to_owned(), index);
         Some(index)
     }
+}
+
+pub fn header_bytes(headers: &Headers) -> usize {
+    headers
+        .iter()
+        .map(|(name, value)| 64 + name.len() + value.len())
+        .sum()
+}
+
+fn capture_headers(headers: &mut Headers, fields: &Value, url: &Url) -> bool {
+    let Some(fields) = fields.as_object() else {
+        return false;
+    };
+    let mut budget = 8192_usize.saturating_sub(header_bytes(headers));
+    let mut truncated = false;
+    for (name, value) in fields {
+        let Some(value) = value.as_str() else {
+            continue;
+        };
+        if name.len() > 256 || !name.is_ascii() {
+            truncated = true;
+            continue;
+        }
+        let name = name.to_ascii_lowercase();
+        if headers.contains_key(&name) {
+            continue;
+        }
+        let mut value = value;
+        let sanitized;
+        if sensitive_name(&name) {
+            value = "[redacted]";
+        } else if matches!(name.as_str(), "location" | "referer" | "content-location") {
+            if let Ok(target) = url.join(value) {
+                sanitized = public_url(&target);
+                if !target.username().is_empty() || target.password().is_some() {
+                    value = "[redacted]";
+                } else if sanitized != target.as_str() {
+                    value = &sanitized;
+                }
+            }
+        }
+        let mut end = value.len().min(2048);
+        while !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        truncated |= end != value.len();
+        let size = 64 + name.len() + end;
+        if let Some(remaining) = budget.checked_sub(size) {
+            budget = remaining;
+            headers.insert(name, value[..end].to_owned());
+        } else {
+            truncated = true;
+        }
+    }
+    truncated
 }
 
 fn parse_url(value: &Value) -> Option<Url> {

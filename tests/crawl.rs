@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use flate2::{Compression, write::GzEncoder};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[test]
 #[ignore = "requires the Obscura v0.2.8 executable in OBSCURA_BIN"]
@@ -83,6 +83,56 @@ fn maps_rendered_app_and_network() {
         )["status"],
         200
     );
+    let api = edge(
+        &root,
+        &format!("endpoint:GET {site}/api/items"),
+        "calls_endpoint",
+    );
+    assert_eq!(api["request_headers"]["x-fixture-request"], "webmap");
+    assert_eq!(api["request_headers"]["authorization"], "[redacted]");
+    assert_eq!(api["response_headers"]["x-fixture-response"], "items");
+    assert_eq!(api["response_headers"]["set-cookie"], "[redacted]");
+    let route = format!("page:{site}/client-route?sort=1&sort=2#/view?token=%5Bredacted%5D");
+    assert_eq!(
+        nodes[&route]["url_parameters"],
+        json!([
+            {"name":"sort","value":"1","location":"query"},
+            {"name":"sort","value":"2","location":"query"},
+            {"name":"token","value":"[redacted]","location":"fragment_query"}
+        ])
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-auth-value"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-fragment-value"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-cookie-value"));
+    let form = format!("form:{root}:0");
+    let input_id = |name| {
+        nodes
+            .iter()
+            .find(|(_, node)| node["kind"] == "input" && node["details"]["id"] == name)
+            .map(|(id, _)| id.as_str())
+            .unwrap()
+    };
+    edge(&form, input_id("coupon"), "contains_input");
+    edge(
+        &format!("form:{root}:1"),
+        input_id("search"),
+        "contains_input",
+    );
+    edge(&root, input_id("notes"), "contains_input");
+    assert_eq!(nodes[input_id("notes")]["details"]["editable"], true);
+    assert_eq!(nodes[input_id("quantity")]["details"]["type"], "spinbutton");
+    assert_eq!(nodes[input_id("files")]["details"]["multiple"], true);
+    let output_id = format!("output:{root}:0");
+    edge(&root, &output_id, "contains_output");
+    assert_eq!(nodes[&output_id]["details"]["role"], "status");
+    edge(
+        input_id("preview"),
+        &format!("endpoint:GET {site}/preview"),
+        "declares_action",
+    );
+    edge(&root, "host:127.0.0.1", "accesses_host");
+    edge(&root, "host:localhost", "accesses_host");
+    assert!(!nodes.contains_key("host:declared.invalid"));
     assert_eq!(
         edge(
             &root,
@@ -99,6 +149,12 @@ fn maps_rendered_app_and_network() {
         &format!("page:{site}/schema"),
         &format!("endpoint:GET {site}/v1/items"),
         "declares_operation",
+    );
+    assert_eq!(
+        nodes[&format!("endpoint:GET {site}/v1/items")]["details"]["declared_url_parameters"],
+        json!([
+            {"name":"limit","location":"query","required":false}
+        ])
     );
     edge(
         &format!("form:{root}:0"),
@@ -245,6 +301,7 @@ async fn rest_controls_and_queries_a_crawl() {
     assert_eq!(summary.status(), StatusCode::OK);
     let summary: Value = body(summary).await;
     assert_eq!(summary["seed"], format!("{site}/"));
+    assert_eq!(summary["node_kinds"]["host"], 2);
 
     let node = client
         .get(format!("{base}/v1/node"))
@@ -263,6 +320,31 @@ async fn rest_controls_and_queries_a_crawl() {
     assert_eq!(node["next_offset"], 1);
     assert_eq!(node["connections"][0]["evidence"], "observed");
     assert_eq!(node["connections"][0]["status"], 200);
+    assert_eq!(
+        node["connections"][0]["request_headers"]["x-fixture-request"],
+        "webmap"
+    );
+    assert_eq!(
+        node["connections"][0]["response_headers"]["x-fixture-response"],
+        "items"
+    );
+
+    let route = body(
+        client
+            .get(format!("{base}/v1/node"))
+            .query(&[
+                ("scan_id", id),
+                (
+                    "id",
+                    "/client-route?sort=1&sort=2#/view?token=fixture-fragment-value",
+                ),
+            ])
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(route["node"]["url_parameters"][2]["value"], "[redacted]");
 
     let data: Value = body(
         client
@@ -338,26 +420,35 @@ fn answer(mut stream: TcpStream, site: &str, port: u16, paths: &Mutex<Vec<String
         }
     }
     let (status, content_type, extra, body) = match path {
-        "/" => ("200 OK", "text/html", String::new(), br#"<!doctype html>
+        "/" => ("200 OK", "text/html", String::new(), format!(r#"<!doctype html>
             <title>Fixture shop</title><link rel="stylesheet" href="/shop.css">
             <link rel="service-desc" href="/schema"><main><h1>Shop</h1>
-            <form method="post" action="/submit"><label>Email<input name="email" type="email" required></label></form>
-            <a href="/redirect">Outside redirect</a><script src="/app.js"></script></main>"#.to_vec()),
+            <form id="checkout" method="post" action="/submit"><label>Email<input name="email" type="email" required></label>
+            <input id="files" type="file" multiple><button id="preview" formaction="/preview" formmethod="get">Preview</button></form>
+            <input id="coupon" name="coupon" form="checkout"><div id="notes" contenteditable="TRUE"></div>
+            <div id="quantity" role="spinbutton"></div>
+            <div role="form" aria-label="Custom search"><div id="search" role="searchbox"></div></div>
+            <output id="total" role="status" aria-label="Order total"></output>
+            <a href="/client-route?sort=1&amp;sort=2#/view?token=fixture-fragment-value">Route parameters</a>
+            <a href="https://declared.invalid/never">Declared only</a>
+            <link rel="stylesheet" href="http://localhost:{port}/embedded.css">
+            <a href="/redirect">Outside redirect</a><script src="/app.js"></script></main>"#).into_bytes()),
         "/app.js" => ("200 OK", "application/javascript", String::new(), br#"
             const link = document.createElement('a');
             link.setAttribute('href', '/client-route');
             link.textContent = 'Client route';
             document.querySelector('main').appendChild(link);
-            fetch('/api/items').then(response => response.json()).then(data => {
+            fetch('/api/items', {headers: {'X-Fixture-Request': 'webmap', Authorization: 'Bearer fixture-auth-value'}}).then(response => response.json()).then(data => {
               document.querySelector('h1').textContent = data.heading;
             });
             setTimeout(() => { fetch('/api/later'); }, 500);"#.to_vec()),
-        "/shop.css" => ("200 OK", "text/css", String::new(), b"main{max-width:70ch}".to_vec()),
+        "/shop.css" | "/embedded.css" => ("200 OK", "text/css", String::new(), b"main{max-width:70ch}".to_vec()),
         "/client-route" => ("200 OK", "text/html", String::new(), b"<title>Client route</title><h1>Rendered link target</h1>".to_vec()),
+        "/client-route?sort=1&sort=2" => ("200 OK", "text/html", String::new(), b"<title>Route parameters</title>".to_vec()),
         "/catalog-only" => ("200 OK", "text/html", String::new(), b"<title>Sitemap page</title>".to_vec()),
-        "/api/items" => ("200 OK", "application/json", String::new(), br#"{"heading":"Loaded asynchronously"}"#.to_vec()),
+        "/api/items" => ("200 OK", "application/json", "X-Fixture-Response: items\r\nSet-Cookie: auth=fixture-cookie-value\r\n".to_owned(), br#"{"heading":"Loaded asynchronously"}"#.to_vec()),
         "/api/later" => ("200 OK", "application/json", String::new(), br#"{"ok":true}"#.to_vec()),
-        "/schema" => ("200 OK", "application/json", String::new(), br#"{"openapi":"3.1.0","servers":[{"url":"/v1"}],"paths":{"/items":{"get":{"summary":"List items"}}}}"#.to_vec()),
+        "/schema" => ("200 OK", "application/json", String::new(), br#"{"openapi":"3.1.0","servers":[{"url":"/v1"}],"paths":{"/items":{"get":{"summary":"List items","parameters":[{"name":"limit","in":"query"}]}}}}"#.to_vec()),
         "/redirect" => ("302 Found", "text/plain", format!("Location: http://localhost:{port}/outside\r\n"), Vec::new()),
         "/outside" => (
             "200 OK", "text/html", String::new(),

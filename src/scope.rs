@@ -1,4 +1,5 @@
-use url::Url;
+use serde::{Deserialize, Serialize};
+use url::{Url, form_urlencoded};
 
 pub const AGENT: &str = "ObscuraWebMap/0.1";
 
@@ -25,35 +26,85 @@ pub fn resolve(base: &Url, reference: &str) -> Option<Url> {
 }
 
 pub fn public_url(url: &Url) -> String {
-    let Some(_) = url.query() else {
+    let fragment_query = url.fragment().and_then(|route| route.split_once('?'));
+    if url.query().is_none() && fragment_query.is_none() {
         return url.to_string();
-    };
+    }
     let mut redacted = url.clone();
-    let pairs = url.query_pairs().map(|(key, value)| {
-        let lower = key.to_ascii_lowercase();
-        let sensitive = [
-            "token",
-            "secret",
-            "password",
-            "passwd",
-            "signature",
-            "credential",
-        ]
-        .iter()
-        .any(|part| lower.contains(part))
-            || matches!(
-                lower.as_str(),
-                "key" | "api_key" | "apikey" | "auth" | "session" | "code"
-            );
-        (
-            key,
-            if sensitive {
-                "[redacted]".into()
-            } else {
-                value
-            },
-        )
-    });
-    redacted.query_pairs_mut().clear().extend_pairs(pairs);
+    if let Some(query) = url.query() {
+        redacted.set_query(Some(&redact_query(query)));
+    }
+    if let Some((route, query)) = fragment_query {
+        redacted.set_fragment(Some(&format!("{route}?{}", redact_query(query))));
+    }
     redacted.into()
+}
+
+fn redact_query(query: &str) -> String {
+    form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(
+            form_urlencoded::parse(query.as_bytes()).map(|(name, value)| {
+                let value = if sensitive_name(&name.to_ascii_lowercase()) {
+                    "[redacted]".into()
+                } else {
+                    value
+                };
+                (name, value)
+            }),
+        )
+        .finish()
+}
+
+pub fn sensitive_name(lowercase: &str) -> bool {
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "signature",
+        "credential",
+        "cookie",
+        "authorization",
+        "api-key",
+        "api_key",
+        "apikey",
+        "session",
+        "csrf",
+        "xsrf",
+    ]
+    .iter()
+    .any(|part| lowercase.contains(part))
+        || matches!(lowercase, "key" | "auth" | "code")
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct UrlParameter {
+    pub(crate) name: String,
+    pub(crate) value: String,
+    location: ParameterLocation,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ParameterLocation {
+    Query,
+    FragmentQuery,
+}
+
+pub(crate) fn url_parameters(public: &str) -> Vec<UrlParameter> {
+    let (main, fragment) = public.split_once('#').unwrap_or((public, ""));
+    [
+        (main, ParameterLocation::Query),
+        (fragment, ParameterLocation::FragmentQuery),
+    ]
+    .into_iter()
+    .filter_map(|(part, location)| part.split_once('?').map(|(_, query)| (query, location)))
+    .flat_map(|(query, location)| {
+        form_urlencoded::parse(query.as_bytes()).map(move |(name, value)| UrlParameter {
+            name: name.into_owned(),
+            value: value.into_owned(),
+            location,
+        })
+    })
+    .collect()
 }
