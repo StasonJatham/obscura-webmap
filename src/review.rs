@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::query::SavedGraph;
 
@@ -33,16 +33,6 @@ struct ReportMessage {
     rule_id: Option<String>,
     line: Option<u32>,
     column: Option<u32>,
-    severity: u8,
-}
-
-#[derive(Serialize)]
-pub(crate) struct Finding<'a> {
-    tool: &'static str,
-    pub(crate) rule: &'a str,
-    pub(crate) file: &'a str,
-    pub(crate) line: u32,
-    pub(crate) column: u32,
     severity: u8,
 }
 
@@ -93,14 +83,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
                 count <= MAX_FINDINGS,
                 "ESLint report exceeds {MAX_FINDINGS} sink findings"
             );
-            graph.add_source_finding(Finding {
-                tool: "eslint",
-                rule: &rule,
-                file: &path,
-                line,
-                column,
-                severity: message.severity,
-            });
+            graph.add_eslint_finding(&path, &rule, line, column, message.severity);
         }
     }
     let mut output = io::stdout().lock();

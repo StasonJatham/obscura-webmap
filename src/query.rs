@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::graph::{Coverage, Edge, Graph, Node};
-use crate::review::Finding;
 use crate::scope::{public_url, resolve};
 
 #[derive(clap::Args)]
@@ -159,17 +158,21 @@ impl SavedGraph {
         });
     }
 
-    pub(crate) fn add_source_finding(&mut self, finding: Finding<'_>) {
-        let id = format!(
-            "code_sink:{}:{}:{}:{}",
-            finding.file, finding.line, finding.column, finding.rule
-        );
+    pub(crate) fn add_eslint_finding(
+        &mut self,
+        file: &str,
+        rule: &str,
+        line: u32,
+        column: u32,
+        severity: u8,
+    ) {
+        let id = format!("code_sink:{file}:{line}:{column}:{rule}");
         let previous = self.nodes.insert(
             id.clone(),
             Node {
                 kind: Cow::Borrowed("code_sink"),
                 url: None,
-                details: json!(finding),
+                details: json!({"tool":"eslint","rule":rule,"file":file,"line":line,"column":column,"severity":severity}),
                 url_parameters: Vec::new(),
                 path_note: None,
             },
