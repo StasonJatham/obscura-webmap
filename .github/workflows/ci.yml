@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Format, lint, and test
+        run: |
+          cargo +stable fmt --all -- --check
+          cargo +stable clippy --locked --all-targets -- -D warnings
+          cargo +stable test --locked --all-targets
+      - name: Test with Obscura
+        run: |
+          browser_dir="$RUNNER_TEMP/webmap-obscura"
+          mkdir -p "$browser_dir"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$browser_dir/obscura.tar.gz" \
+            https://github.com/h4ckf0r0day/obscura/releases/download/v0.2.8/obscura-x86_64-linux.tar.gz
+          printf '%s  %s\n' f651a7f478affbc386d2b1a64b8583893b7d81760fb00de7b1ce75a7f8c244ec \
+            "$browser_dir/obscura.tar.gz" | sha256sum --check
+          tar -xzf "$browser_dir/obscura.tar.gz" -C "$browser_dir"
+          OBSCURA_BIN="$browser_dir/obscura" cargo +stable test --locked --test crawl -- --ignored
+      - name: Verify the release build and source package
+        run: |
+          cargo +stable build --locked --release
+          cargo +stable package --locked
+      - name: Audit locked dependencies
+        run: |
+          audit_dir="$RUNNER_TEMP/webmap-cargo-audit"
+          mkdir -p "$audit_dir"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$audit_dir/cargo-audit.tgz" \
+            https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz
+          printf '%s  %s\n' b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59 \
+            "$audit_dir/cargo-audit.tgz" | sha256sum --check
+          tar -xzf "$audit_dir/cargo-audit.tgz" -C "$audit_dir"
+          "$audit_dir/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0/cargo-audit" audit
+
+  minimum-rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Rust 1.86 compatibility
+        run: |
+          rustup toolchain install 1.86.0 --profile minimal
+          cargo +1.86.0 check --locked --all-targets

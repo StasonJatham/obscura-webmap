@@ -29,6 +29,12 @@ curl -fsSG "$base/v1/node" --data-urlencode "scan_id=$scan_id" --data-urlencode 
 
 Agents can search the graph, trace where an API call was observed, or download the full JSON. [REST API](.agents/skills/obscura-webmap/references/rest-api.md) · [Agent skill](.agents/skills/obscura-webmap/SKILL.md) · [CLI queries](docs/agent-queries.md)
 
+Configure the browser and loopback bind address with `serve --obscura` and `serve --bind`. Set scan limits in the scan request. Use `obscura-webmap --help` for CLI options.
+
+## Development
+
+Run `cargo test --locked`. The browser fixtures use Obscura v0.2.8 and loopback HTTP. [Project layout and verification](docs/CONTRIBUTING.md)
+
 ## Benchmarks
 
 - The crawler rendered 16 Books to Scrape pages in 13.38 s with four concurrent renders on macOS ARM64.
